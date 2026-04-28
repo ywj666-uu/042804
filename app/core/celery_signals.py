@@ -1,10 +1,16 @@
-import uuid
-import threading
-import queue
-import asyncio
-from datetime import datetime
+"""
+Celery 信号处理器（简化版）
+- 不再直接处理业务逻辑
+- 只负责发送轻量级的监控任务到 monitoring 队列
+- 完全利用 Celery 原生的可靠性
+- 避免多线程和异步事件循环的复杂性
+
+工作流程：
+Celery 信号 → 发送监控任务 → 监控 Worker 消费 → 处理数据库/告警/通知
+"""
+
+import ast
 from typing import Dict, Any, Optional
-from concurrent.futures import ThreadPoolExecutor, Future
 
 from celery import signals
 from celery.signals import (
@@ -18,73 +24,25 @@ from celery.signals import (
     after_task_publish
 )
 
-from app.core.metrics import metrics_collector
-from app.core.database import sync_session_maker
-from app.models import Task as DBTask, TaskStatus
-from app.core.config import settings
-from app.services.alert_service import alert_service
+from app.tasks.monitoring_tasks import (
+    process_task_submit,
+    process_task_start,
+    process_task_complete,
+    process_task_retry,
+    process_task_cancel,
+    update_task_status,
+    record_metrics
+)
+from app.models import TaskStatus
 
 
-class AsyncEventProcessor:
-    """
-    异步事件处理器
-    使用独立线程和队列处理异步事件，避免阻塞 Celery Worker 主线程
-    """
-    
-    def __init__(self, max_workers: int = 4):
-        self._executor = ThreadPoolExecutor(max_workers=max_workers)
-        self._pending_tasks: Dict[str, Any] = {}
-        self._lock = threading.Lock()
-    
-    def submit(self, func, *args, **kwargs) -> Future:
-        """
-        提交异步任务到线程池执行
-        """
-        return self._executor.submit(func, *args, **kwargs)
-    
-    def store_task_context(self, task_id: str, context: Dict[str, Any]):
-        """
-        存储任务上下文（在任务开始前）
-        """
-        with self._lock:
-            self._pending_tasks[task_id] = context
-    
-    def get_task_context(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """
-        获取任务上下文（在任务结束时）
-        """
-        with self._lock:
-            return self._pending_tasks.get(task_id)
-    
-    def remove_task_context(self, task_id: str):
-        """
-        移除任务上下文
-        """
-        with self._lock:
-            self._pending_tasks.pop(task_id, None)
-    
-    def shutdown(self):
-        self._executor.shutdown(wait=True)
-
-
-async_event_processor = AsyncEventProcessor()
-
-
-def _update_db_task_status(task_uuid: str, status: TaskStatus, **kwargs):
-    """
-    同步更新数据库任务状态
-    在独立线程中执行，不阻塞 Worker 主线程
-    """
-    try:
-        with sync_session_maker() as session:
-            task = session.query(DBTask).filter(DBTask.uuid == task_uuid).first()
-            if task:
-                task.status = status
-                for key, value in kwargs.items():
-                    setattr(task, key, value)
-                session.commit()
-    except Exception as e:
-        print(f"[Signal Handler] Failed to update DB task status: {e}")
+_task_context_store: Dict[str, Dict[str, Any]] = {}
+"""
+简单的任务上下文存储
+用于在 task_prerun 时存储上下文，在 task_success/task_failure 时使用
+Key: Celery task_id
+Value: {'task_uuid': ..., 'task_name': ...}
+"""
 
 
 def _extract_task_uuid(args: tuple) -> Optional[str]:
@@ -104,10 +62,28 @@ def _extract_task_uuid(args: tuple) -> Optional[str]:
     return None
 
 
+def _extract_task_uuid_from_argsrepr(argsrepr: str) -> Optional[str]:
+    """
+    从 argsrepr 字符串中提取 task_uuid
+    用于 after_task_publish 信号（此时只有字符串表示的参数）
+    """
+    try:
+        args = ast.literal_eval(argsrepr)
+        return _extract_task_uuid(tuple(args) if isinstance(args, list) else args)
+    except (ValueError, SyntaxError):
+        return None
+
+
 @after_task_publish.connect
 def on_task_published(sender=None, headers=None, body=None, **kwargs):
     """
-    任务发布到队列时触发
+    任务发布到队列后触发
+    发送 process_task_submit 监控任务
+    
+    注意：
+    - 此时任务还没有开始执行
+    - 我们可以获取到: task_name, task_id, argsrepr
+    - 我们可以从 argsrepr 中提取 task_uuid
     """
     if headers is None:
         return
@@ -116,74 +92,68 @@ def on_task_published(sender=None, headers=None, body=None, **kwargs):
     task_id = headers.get('id')
     argsrepr = headers.get('argsrepr', '[]')
     
-    try:
-        import ast
-        args = ast.literal_eval(argsrepr)
-    except:
-        args = []
-    
-    task_uuid = _extract_task_uuid(args)
-    
-    metrics_collector.task_submitted(task_name or 'unknown')
+    task_uuid = _extract_task_uuid_from_argsrepr(argsrepr)
     
     if task_uuid:
-        async_event_processor.submit(
-            _update_db_task_status,
-            task_uuid,
-            TaskStatus.PENDING
+        process_task_submit.delay(
+            task_uuid=str(task_uuid),
+            task_name=str(task_name) if task_name else 'unknown',
+            celery_task_id=str(task_id) if task_id else ''
         )
+        print(f"[Signal] Task published: {task_name} ({task_uuid})")
 
 
 @task_prerun.connect
 def on_task_prerun(task_id=None, task=None, args=None, kwargs=None, **kwargs_extra):
     """
     任务开始执行前触发
+    1. 存储任务上下文（task_uuid, task_name）
+    2. 发送 process_task_start 监控任务
     """
     task_name = task.name if task else 'unknown'
     
-    metrics_collector.task_started(task_name, task_id)
-    
     task_uuid = _extract_task_uuid(args or ())
     
-    if task_uuid:
-        context = {
+    if task_uuid and task_id:
+        _task_context_store[task_id] = {
             'task_uuid': task_uuid,
-            'task_name': task_name,
-            'start_time': datetime.utcnow()
+            'task_name': task_name
         }
-        async_event_processor.store_task_context(task_id, context)
         
-        async_event_processor.submit(
-            _update_db_task_status,
-            task_uuid,
-            TaskStatus.PROCESSING,
-            started_at=datetime.utcnow()
+        process_task_start.delay(
+            task_uuid=str(task_uuid),
+            task_name=str(task_name),
+            task_id=str(task_id)
         )
+        print(f"[Signal] Task started: {task_name} ({task_uuid})")
 
 
 @task_success.connect
 def on_task_success(sender=None, result=None, **kwargs):
     """
     任务执行成功时触发
+    发送 process_task_complete 监控任务（状态=SUCCESS）
     """
     task_id = kwargs.get('task_id')
     task_name = sender.name if sender else 'unknown'
     
-    metrics_collector.task_completed(task_name, task_id, status="SUCCESS")
+    if not task_id:
+        return
     
-    context = async_event_processor.get_task_context(task_id)
+    context = _task_context_store.pop(task_id, None)
+    
     if context:
         task_uuid = context.get('task_uuid')
-        if task_uuid:
-            async_event_processor.submit(
-                _update_db_task_status,
-                task_uuid,
-                TaskStatus.SUCCESS,
-                completed_at=datetime.utcnow(),
-                result=str(result)
-            )
         
-        async_event_processor.remove_task_context(task_id)
+        if task_uuid:
+            process_task_complete.delay(
+                task_uuid=str(task_uuid),
+                task_name=str(task_name),
+                task_id=str(task_id),
+                status='SUCCESS',
+                result=result
+            )
+            print(f"[Signal] Task succeeded: {task_name} ({task_uuid})")
 
 
 @task_failure.connect
@@ -191,107 +161,88 @@ def on_task_failure(sender=None, exception=None, args=None, kwargs=None,
                      traceback=None, einfo=None, task_id=None, **kwargs_extra):
     """
     任务执行失败时触发
+    发送 process_task_complete 监控任务（状态=FAILED）
     """
     task_name = sender.name if sender else 'unknown'
-    error_type = type(exception).__name__ if exception else 'Unknown'
+    error_message = str(exception) if exception else 'Unknown error'
+    traceback_info = str(einfo) if einfo else None
     
-    metrics_collector.task_failed(task_name, task_id, error_type)
+    context = None
+    if task_id:
+        context = _task_context_store.pop(task_id, None)
     
-    context = async_event_processor.get_task_context(task_id)
+    if not context:
+        task_uuid = _extract_task_uuid(args or ())
+        if task_uuid:
+            context = {'task_uuid': task_uuid, 'task_name': task_name}
+    
     if context:
         task_uuid = context.get('task_uuid')
-        if task_uuid:
-            error_msg = str(exception) if exception else 'Unknown error'
-            
-            async_event_processor.submit(
-                _update_db_task_status,
-                task_uuid,
-                TaskStatus.FAILED,
-                completed_at=datetime.utcnow(),
-                error_message=error_msg,
-                traceback=str(einfo) if einfo else None
-            )
-            
-            async_event_processor.submit(
-                _check_and_send_alert,
-                task_uuid,
-                error_msg,
-                task_name
-            )
+        stored_task_name = context.get('task_name', task_name)
         
-        async_event_processor.remove_task_context(task_id)
+        if task_uuid:
+            retry_count = context.get('retry_count', 0) if context else 0
+            
+            process_task_complete.delay(
+                task_uuid=str(task_uuid),
+                task_name=str(stored_task_name),
+                task_id=str(task_id) if task_id else '',
+                status='FAILED',
+                error_message=error_message,
+                traceback_info=traceback_info,
+                retry_count=retry_count,
+                max_retries=5
+            )
+            print(f"[Signal] Task failed: {stored_task_name} ({task_uuid})")
 
 
 @task_retry.connect
 def on_task_retry(sender=None, request=None, reason=None, **kwargs):
     """
     任务重试时触发
+    发送 process_task_retry 监控任务
     """
     task_name = sender.name if sender else 'unknown'
     retry_count = request.retries if hasattr(request, 'retries') else 0
     task_id = request.id if hasattr(request, 'id') else None
+    args = request.args if hasattr(request, 'args') else ()
     
-    metrics_collector.task_retried(task_name, retry_count)
+    task_uuid = _extract_task_uuid(args)
     
-    if task_id:
-        context = async_event_processor.get_task_context(task_id)
-        if context:
-            task_uuid = context.get('task_uuid')
-            if task_uuid:
-                async_event_processor.submit(
-                    _update_db_task_status,
-                    task_uuid,
-                    TaskStatus.PENDING,
-                    retry_count=retry_count
-                )
+    if task_uuid:
+        if task_id:
+            context = _task_context_store.get(task_id, {})
+            context['retry_count'] = retry_count
+            _task_context_store[task_id] = context
+        
+        process_task_retry.delay(
+            task_uuid=str(task_uuid),
+            task_name=str(task_name),
+            retry_count=int(retry_count),
+            reason=str(reason) if reason else None
+        )
+        print(f"[Signal] Task retry: {task_name} ({task_uuid}), count: {retry_count}")
 
 
 @task_revoked.connect
 def on_task_revoked(sender=None, request=None, terminated=None, signum=None, **kwargs):
     """
     任务被取消时触发
+    发送 process_task_cancel 监控任务
     """
     task_id = request.id if hasattr(request, 'id') else None
+    args = request.args if hasattr(request, 'args') else ()
     
     if task_id:
-        context = async_event_processor.get_task_context(task_id)
-        if context:
-            task_uuid = context.get('task_uuid')
-            if task_uuid:
-                async_event_processor.submit(
-                    _update_db_task_status,
-                    task_uuid,
-                    TaskStatus.CANCELLED,
-                    cancelled_at=datetime.utcnow()
-                )
-        
-        async_event_processor.remove_task_context(task_id)
-
-
-def _check_and_send_alert(task_uuid: str, error: str, task_name: str):
-    """
-    检查是否需要发送告警
-    在独立线程中执行
-    """
-    if not settings.ALERT_ON_FAILED_TASK:
-        return
+        _task_context_store.pop(task_id, None)
     
-    try:
-        with sync_session_maker() as session:
-            task = session.query(DBTask).filter(DBTask.uuid == task_uuid).first()
-            if task:
-                if task.retry_count >= task.max_retries:
-                    import asyncio
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
-                    try:
-                        loop.run_until_complete(
-                            alert_service.alert_task_failed(task, error)
-                        )
-                    finally:
-                        loop.close()
-    except Exception as e:
-        print(f"[Signal Handler] Failed to send alert: {e}")
+    task_uuid = _extract_task_uuid(args)
+    
+    if task_uuid:
+        process_task_cancel.delay(
+            task_uuid=str(task_uuid)
+        )
+        print(f"[Signal] Task revoked: {task_uuid}")
 
 
 def register_signal_handlers():

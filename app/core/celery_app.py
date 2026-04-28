@@ -40,6 +40,15 @@ task_queues = (
         }
     ),
     Queue(
+        'monitoring',
+        default_exchange,
+        routing_key='monitoring',
+        queue_arguments={
+            'x-dead-letter-exchange': settings.CELERY_DEAD_LETTER_EXCHANGE,
+            'x-dead-letter-routing-key': settings.CELERY_DEAD_LETTER_ROUTING_KEY
+        }
+    ),
+    Queue(
         settings.CELERY_DEAD_LETTER_QUEUE,
         dlx_exchange,
         routing_key=settings.CELERY_DEAD_LETTER_ROUTING_KEY
@@ -59,6 +68,10 @@ task_routes = {
     'app.tasks.sample_tasks.email_sending_task': {
         'queue': 'low_priority',
         'routing_key': 'low_priority'
+    },
+    'app.tasks.monitoring_tasks.*': {
+        'queue': 'monitoring',
+        'routing_key': 'monitoring'
     },
 }
 

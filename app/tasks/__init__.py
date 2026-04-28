@@ -12,6 +12,18 @@ from app.tasks.sample_tasks import (
     simple_task,
     TASK_REGISTRY
 )
+from app.tasks.monitoring_tasks import (
+    process_task_submit,
+    process_task_start,
+    process_task_complete,
+    process_task_retry,
+    process_task_cancel,
+    update_task_status,
+    record_metrics,
+    send_failure_alert,
+    notify_task_event,
+    MonitoringBaseTask
+)
 
 __all__ = [
     "BaseTask",
@@ -23,5 +35,15 @@ __all__ = [
     "email_sending_task",
     "failure_test_task",
     "simple_task",
-    "TASK_REGISTRY"
+    "TASK_REGISTRY",
+    "process_task_submit",
+    "process_task_start",
+    "process_task_complete",
+    "process_task_retry",
+    "process_task_cancel",
+    "update_task_status",
+    "record_metrics",
+    "send_failure_alert",
+    "notify_task_event",
+    "MonitoringBaseTask"
 ]
