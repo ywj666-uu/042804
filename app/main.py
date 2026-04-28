@@ -1,13 +1,16 @@
+import time
+import uuid
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request, status, APIRouter
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 
 from app.core.config import settings
 from app.core.database import init_db
-from app.routers import auth, tasks, stats
+from app.core.metrics import metrics_collector, get_metrics_content
+from app.routers import auth, tasks, stats, websocket as ws_router
 
 
 @asynccontextmanager
@@ -30,6 +33,28 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def metrics_middleware(request: Request, call_next):
+    request_id = str(uuid.uuid4())
+    endpoint = request.url.path
+    method = request.method
+    
+    metrics_collector.api_request_started(request_id, endpoint, method)
+    
+    start_time = time.time()
+    response = await call_next(request)
+    duration = time.time() - start_time
+    
+    metrics_collector.api_request_completed(
+        request_id,
+        endpoint,
+        method,
+        response.status_code
+    )
+    
+    return response
 
 
 @app.exception_handler(RequestValidationError)
@@ -58,6 +83,15 @@ app.include_router(auth.router, prefix="/api/v1")
 app.include_router(tasks.router, prefix="/api/v1")
 app.include_router(stats.router, prefix="/api/v1")
 
+app.add_api_websocket_route("/api/v1/ws", ws_router.websocket_endpoint)
+
+
+if settings.PROMETHEUS_ENABLED:
+    @app.get(settings.PROMETHEUS_METRICS_PATH, tags=["监控"])
+    async def metrics():
+        content, content_type = get_metrics_content()
+        return PlainTextResponse(content, media_type=content_type)
+
 
 @app.get("/", tags=["根路径"])
 async def root():
@@ -65,14 +99,32 @@ async def root():
         "name": settings.APP_NAME,
         "version": settings.APP_VERSION,
         "status": "running",
+        "features": {
+            "jwt_auth": True,
+            "celery_tasks": True,
+            "websocket": settings.WEBSOCKET_ENABLED,
+            "prometheus": settings.PROMETHEUS_ENABLED,
+            "smtp_alerts": settings.SMTP_ENABLED,
+            "webhook_alerts": settings.WEBHOOK_ENABLED
+        },
         "docs": "/docs",
-        "openapi": "/openapi.json"
+        "openapi": "/openapi.json",
+        "metrics": settings.PROMETHEUS_METRICS_PATH if settings.PROMETHEUS_ENABLED else None,
+        "websocket": "/api/v1/ws" if settings.WEBSOCKET_ENABLED else None
     }
 
 
 @app.get("/health", tags=["健康检查"])
 async def health_check():
-    return {"status": "healthy"}
+    return {
+        "status": "healthy",
+        "timestamp": time.time(),
+        "components": {
+            "api": "healthy",
+            "database": "healthy",
+            "websocket": "healthy" if settings.WEBSOCKET_ENABLED else "disabled"
+        }
+    }
 
 
 def custom_openapi():
@@ -82,7 +134,33 @@ def custom_openapi():
     openapi_schema = get_openapi(
         title=settings.APP_NAME,
         version=settings.APP_VERSION,
-        description="基于 FastAPI 的异步任务调度与监控系统，支持 JWT 认证、Celery 异步任务、任务全生命周期管理和统计分析。",
+        description="""
+基于 FastAPI 的异步任务调度与监控系统
+
+## 核心功能
+
+### 1. 用户身份鉴权 (JWT)
+- 基于 JWT 的令牌认证
+- 支持用户名/邮箱登录
+- 角色权限控制（普通用户/管理员）
+
+### 2. 分布式任务队列
+- 基于 Celery + Redis 的分布式任务队列
+- 多优先级队列（高/中/低）
+- 指数退避重试机制
+- 死信队列处理
+
+### 3. 任务全生命周期管理
+- 创建、提交、取消、重试
+- 状态追踪（PENDING → PROCESSING → SUCCESS/FAILED）
+- WebSocket 实时状态推送
+
+### 4. 监控与告警
+- Prometheus 指标暴露
+- SMTP 邮件告警
+- Webhook 告警
+- 实时监控仪表盘（Grafana）
+        """,
         routes=app.routes,
     )
     

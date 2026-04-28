@@ -6,6 +6,8 @@ from app.core.security import (
     get_current_superuser, get_task_with_permission
 )
 from app.core.celery_app import celery_app
+from app.core.metrics import metrics_collector, get_metrics_content
+from app.core.websocket_manager import websocket_manager
 
 __all__ = [
     "settings", "get_settings",
@@ -13,5 +15,7 @@ __all__ = [
     "verify_password", "get_password_hash", "create_access_token",
     "decode_access_token", "get_current_user", "get_current_active_user",
     "get_current_superuser", "get_task_with_permission",
-    "celery_app"
+    "celery_app",
+    "metrics_collector", "get_metrics_content",
+    "websocket_manager"
 ]
