@@ -8,6 +8,10 @@ from app.core.security import (
 from app.core.celery_app import celery_app
 from app.core.metrics import metrics_collector, get_metrics_content
 from app.core.websocket_manager import websocket_manager
+from app.core.celery_signals import (
+    async_event_processor,
+    register_signal_handlers
+)
 
 __all__ = [
     "settings", "get_settings",
@@ -17,5 +21,7 @@ __all__ = [
     "get_current_superuser", "get_task_with_permission",
     "celery_app",
     "metrics_collector", "get_metrics_content",
-    "websocket_manager"
+    "websocket_manager",
+    "async_event_processor",
+    "register_signal_handlers"
 ]

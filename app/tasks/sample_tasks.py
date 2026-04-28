@@ -1,17 +1,26 @@
 import time
 import random
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import List, Dict
 
 from app.core.celery_app import celery_app
-from app.tasks.base_task import BaseTask
+from app.tasks.base_task import (
+    BaseTask,
+    HighPriorityTask,
+    LowPriorityTask,
+    DefaultPriorityTask
+)
 
 
-@celery_app.task(bind=True, base=BaseTask, name="app.tasks.sample_tasks.long_running_task")
+@celery_app.task(
+    bind=True,
+    base=DefaultPriorityTask,
+    name="app.tasks.sample_tasks.long_running_task"
+)
 def long_running_task(self, task_uuid: str, duration: int = 10, should_fail: bool = False):
     """
     模拟长时间运行的任务
-    :param task_uuid: 任务UUID
+    :param task_uuid: 任务UUID（约定：第一个参数）
     :param duration: 任务持续时间（秒）
     :param should_fail: 是否模拟失败
     """
@@ -22,7 +31,14 @@ def long_running_task(self, task_uuid: str, duration: int = 10, should_fail: boo
     for i in range(total_steps):
         time.sleep(duration / total_steps)
         progress = (i + 1) / total_steps * 100
-        self.update_state(state='PROGRESS', meta={'current': i + 1, 'total': total_steps, 'progress': progress})
+        self.update_state(
+            state='PROGRESS',
+            meta={
+                'current': i + 1,
+                'total': total_steps,
+                'progress': progress
+            }
+        )
     
     return {
         "status": "success",
@@ -32,10 +48,14 @@ def long_running_task(self, task_uuid: str, duration: int = 10, should_fail: boo
     }
 
 
-@celery_app.task(bind=True, base=BaseTask, name="app.tasks.sample_tasks.data_processing_task")
+@celery_app.task(
+    bind=True,
+    base=HighPriorityTask,
+    name="app.tasks.sample_tasks.data_processing_task"
+)
 def data_processing_task(self, task_uuid: str, data: List[Dict], operation: str = "transform"):
     """
-    模拟数据处理任务
+    模拟数据处理任务（高优先级）
     :param task_uuid: 任务UUID
     :param data: 待处理的数据
     :param operation: 操作类型
@@ -82,10 +102,14 @@ def data_processing_task(self, task_uuid: str, data: List[Dict], operation: str 
     }
 
 
-@celery_app.task(bind=True, base=BaseTask, name="app.tasks.sample_tasks.email_sending_task")
+@celery_app.task(
+    bind=True,
+    base=LowPriorityTask,
+    name="app.tasks.sample_tasks.email_sending_task"
+)
 def email_sending_task(self, task_uuid: str, recipients: List[str], subject: str, body: str):
     """
-    模拟邮件发送任务
+    模拟邮件发送任务（低优先级）
     """
     sent_count = 0
     failed_recipients = []
@@ -122,7 +146,11 @@ def email_sending_task(self, task_uuid: str, recipients: List[str], subject: str
     }
 
 
-@celery_app.task(bind=True, base=BaseTask, name="app.tasks.sample_tasks.failure_test_task")
+@celery_app.task(
+    bind=True,
+    base=BaseTask,
+    name="app.tasks.sample_tasks.failure_test_task"
+)
 def failure_test_task(self, task_uuid: str, fail_count: int = 3):
     """
     测试重试机制的任务
@@ -141,9 +169,28 @@ def failure_test_task(self, task_uuid: str, fail_count: int = 3):
     }
 
 
+@celery_app.task(
+    bind=True,
+    base=BaseTask,
+    name="app.tasks.sample_tasks.simple_task"
+)
+def simple_task(self, task_uuid: str, message: str = "Hello"):
+    """
+    最简单的任务示例
+    演示：任务函数只需要关注业务逻辑
+    所有横切关注点（状态更新、监控、通知等）都由信号处理器处理
+    """
+    return {
+        "status": "success",
+        "message": message,
+        "processed_at": datetime.utcnow().isoformat()
+    }
+
+
 TASK_REGISTRY = {
     "long_running_task": long_running_task,
     "data_processing_task": data_processing_task,
     "email_sending_task": email_sending_task,
     "failure_test_task": failure_test_task,
+    "simple_task": simple_task,
 }

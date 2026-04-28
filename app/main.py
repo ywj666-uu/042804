@@ -12,6 +12,8 @@ from app.core.database import init_db
 from app.core.metrics import metrics_collector, get_metrics_content
 from app.routers import auth, tasks, stats, websocket as ws_router
 
+import app.core.celery_signals
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
