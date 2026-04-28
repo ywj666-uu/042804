@@ -3,8 +3,8 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_async_session
-from app.core.security import get_current_active_user, get_current_superuser
-from app.models import User, TaskStatus, TaskPriority
+from app.core.security import get_current_active_user, get_task_with_permission
+from app.models import User, Task, TaskStatus, TaskPriority
 from app.schemas.task import (
     TaskCreate, TaskUpdate, TaskResponse, TaskListResponse,
     TaskStatusResponse, TaskCancelResponse, TaskRetryResponse
@@ -51,25 +51,10 @@ async def create_and_submit_task(
 
 @router.post("/{task_uuid}/submit", response_model=TaskResponse)
 async def submit_task(
-    task_uuid: str,
-    current_user: User = Depends(get_current_active_user),
+    task: Task = Depends(get_task_with_permission),
     db: AsyncSession = Depends(get_async_session)
 ):
     task_service = TaskService(db)
-    task = await task_service.get_by_uuid(task_uuid)
-    
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="任务不存在"
-        )
-    
-    if not current_user.is_superuser and task.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="没有权限操作此任务"
-        )
-    
     try:
         task = await task_service.submit(task)
         return task
@@ -82,25 +67,10 @@ async def submit_task(
 
 @router.post("/{task_uuid}/cancel", response_model=TaskCancelResponse)
 async def cancel_task(
-    task_uuid: str,
-    current_user: User = Depends(get_current_active_user),
+    task: Task = Depends(get_task_with_permission),
     db: AsyncSession = Depends(get_async_session)
 ):
     task_service = TaskService(db)
-    task = await task_service.get_by_uuid(task_uuid)
-    
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="任务不存在"
-        )
-    
-    if not current_user.is_superuser and task.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="没有权限操作此任务"
-        )
-    
     try:
         task = await task_service.cancel(task)
         return TaskCancelResponse(
@@ -117,25 +87,10 @@ async def cancel_task(
 
 @router.post("/{task_uuid}/retry", response_model=TaskRetryResponse)
 async def retry_task(
-    task_uuid: str,
-    current_user: User = Depends(get_current_active_user),
+    task: Task = Depends(get_task_with_permission),
     db: AsyncSession = Depends(get_async_session)
 ):
     task_service = TaskService(db)
-    task = await task_service.get_by_uuid(task_uuid)
-    
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="任务不存在"
-        )
-    
-    if not current_user.is_superuser and task.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="没有权限操作此任务"
-        )
-    
     try:
         task = await task_service.retry(task)
         return TaskRetryResponse(
@@ -185,49 +140,15 @@ async def list_tasks(
 
 @router.get("/{task_uuid}", response_model=TaskResponse)
 async def get_task(
-    task_uuid: str,
-    current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_async_session)
+    task: Task = Depends(get_task_with_permission)
 ):
-    task_service = TaskService(db)
-    task = await task_service.get_by_uuid(task_uuid)
-    
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="任务不存在"
-        )
-    
-    if not current_user.is_superuser and task.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="没有权限查看此任务"
-        )
-    
     return task
 
 
 @router.get("/{task_uuid}/status", response_model=TaskStatusResponse)
 async def get_task_status(
-    task_uuid: str,
-    current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_async_session)
+    task: Task = Depends(get_task_with_permission)
 ):
-    task_service = TaskService(db)
-    task = await task_service.get_by_uuid(task_uuid)
-    
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="任务不存在"
-        )
-    
-    if not current_user.is_superuser and task.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="没有权限查看此任务"
-        )
-    
     return TaskStatusResponse(
         task_uuid=str(task.uuid),
         status=task.status,
@@ -237,26 +158,11 @@ async def get_task_status(
 
 @router.put("/{task_uuid}", response_model=TaskResponse)
 async def update_task(
-    task_uuid: str,
     task_update: TaskUpdate,
-    current_user: User = Depends(get_current_active_user),
+    task: Task = Depends(get_task_with_permission),
     db: AsyncSession = Depends(get_async_session)
 ):
     task_service = TaskService(db)
-    task = await task_service.get_by_uuid(task_uuid)
-    
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="任务不存在"
-        )
-    
-    if not current_user.is_superuser and task.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="没有权限操作此任务"
-        )
-    
     try:
         task = await task_service.update(task, task_update)
         return task
@@ -269,25 +175,9 @@ async def update_task(
 
 @router.delete("/{task_uuid}", response_model=MessageResponse)
 async def delete_task(
-    task_uuid: str,
-    current_user: User = Depends(get_current_active_user),
+    task: Task = Depends(get_task_with_permission),
     db: AsyncSession = Depends(get_async_session)
 ):
-    task_service = TaskService(db)
-    task = await task_service.get_by_uuid(task_uuid)
-    
-    if not task:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="任务不存在"
-        )
-    
-    if not current_user.is_superuser and task.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="没有权限操作此任务"
-        )
-    
     if task.status == TaskStatus.PROCESSING:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
