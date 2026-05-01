@@ -10,7 +10,7 @@ from app.core.metrics import metrics_collector, get_metrics_content
 from app.core.websocket_manager import websocket_manager
 from app.core.celery_signals import register_signal_handlers
 from app.core.redis_pubsub import redis_pubsub
-from app.core.async_redis_publisher import async_redis_publisher
+from app.core.redis_publisher import redis_publisher
 
 __all__ = [
     "settings", "get_settings",
@@ -23,5 +23,5 @@ __all__ = [
     "websocket_manager",
     "register_signal_handlers",
     "redis_pubsub",
-    "async_redis_publisher"
+    "redis_publisher"
 ]

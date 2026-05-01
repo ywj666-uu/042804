@@ -3,6 +3,7 @@
 - 专门处理任务状态更新、数据库写入、WebSocket 推送、告警通知等横切关注点
 - 利用 Celery 原生的可靠性，完全避免多线程和异步事件循环的复杂性
 - 由独立的监控 Worker 消费，不阻塞业务 Worker
+- 完全同步，使用连接池，高性能，线程安全
 
 工作流程：
 1. 业务 Worker 触发 Celery 信号
@@ -25,7 +26,7 @@ from app.core.database import sync_session_maker
 from app.models import Task as DBTask, TaskStatus
 from app.core.metrics import metrics_collector
 from app.core.config import settings
-from app.core.async_redis_publisher import async_redis_publisher
+from app.core.redis_publisher import redis_publisher
 from app.services.alert_service import alert_service
 
 
@@ -219,6 +220,8 @@ def publish_websocket_event(
     发布 WebSocket 事件到 Redis Pub/Sub
     FastAPI 应用会订阅这些事件并推送到 WebSocket 客户端
     
+    完全同步，使用连接池，高性能，线程安全
+    
     Args:
         task_uuid: 任务 UUID
         event_type: 事件类型 (submitted, started, completed, failed, cancelled, retried)
@@ -228,7 +231,7 @@ def publish_websocket_event(
         extra: 额外信息
     """
     try:
-        async_redis_publisher.publish_task_event(
+        redis_publisher.publish_task_event(
             task_uuid=task_uuid,
             event_type=event_type,
             task_name=task_name,
@@ -240,6 +243,7 @@ def publish_websocket_event(
         
     except Exception as e:
         print(f"[Monitoring] Failed to publish WebSocket event: {e}")
+        raise
 
 
 @celery_app.task(
