@@ -3,6 +3,15 @@
 - 专门处理任务状态更新、数据库写入、WebSocket 推送、告警通知等横切关注点
 - 利用 Celery 原生的可靠性，完全避免多线程和异步事件循环的复杂性
 - 由独立的监控 Worker 消费，不阻塞业务 Worker
+
+工作流程：
+1. 业务 Worker 触发 Celery 信号
+2. 信号处理器发送监控任务到 monitoring 队列
+3. 监控 Worker 消费监控任务：
+   a. 更新数据库状态
+   b. 记录 Prometheus 指标
+   c. 发布消息到 Redis Pub/Sub（用于 WebSocket 实时推送）
+   d. 发送告警（如果需要）
 """
 
 import time
@@ -16,6 +25,7 @@ from app.core.database import sync_session_maker
 from app.models import Task as DBTask, TaskStatus
 from app.core.metrics import metrics_collector
 from app.core.config import settings
+from app.core.redis_pubsub import sync_redis_publisher
 from app.services.alert_service import alert_service
 
 
@@ -24,6 +34,7 @@ class MonitoringBaseTask(CeleryTask):
     监控任务基类
     - 低优先级，不影响业务任务
     - 专门的 monitoring 队列
+    - 自带重试策略
     """
     abstract = True
     queue = 'monitoring'
@@ -45,7 +56,6 @@ def update_task_status(
 ):
     """
     更新任务状态到数据库
-    这个任务由 Celery 信号触发，专门处理数据库写入
     
     Args:
         task_uuid: 任务 UUID
@@ -110,7 +120,6 @@ def record_metrics(
 ):
     """
     记录 Prometheus 指标
-    这个任务由 Celery 信号触发，专门处理指标收集
     
     Args:
         metric_type: 指标类型 (submitted, started, completed, failed, retried)
@@ -195,31 +204,42 @@ def send_failure_alert(
 @celery_app.task(
     bind=True,
     base=MonitoringBaseTask,
-    name="app.tasks.monitoring_tasks.notify_task_event"
+    name="app.tasks.monitoring_tasks.publish_websocket_event"
 )
-def notify_task_event(
+def publish_websocket_event(
     self,
     task_uuid: str,
     event_type: str,
-    task_status: str = None,
+    task_name: str = None,
+    status: str = None,
+    user_id: int = None,
     extra: Dict[str, Any] = None
 ):
     """
-    通知任务事件（WebSocket 推送）
+    发布 WebSocket 事件到 Redis Pub/Sub
+    FastAPI 应用会订阅这些事件并推送到 WebSocket 客户端
     
     Args:
         task_uuid: 任务 UUID
         event_type: 事件类型 (submitted, started, completed, failed, cancelled, retried)
-        task_status: 任务状态
+        task_name: 任务名称
+        status: 任务状态
+        user_id: 用户 ID
         extra: 额外信息
     """
-    extra = extra or {}
-    
     try:
-        print(f"[Monitoring] Task event: {event_type} for {task_uuid}, status: {task_status}")
+        sync_redis_publisher.publish_task_event(
+            task_uuid=task_uuid,
+            event_type=event_type,
+            task_name=task_name,
+            status=status,
+            user_id=user_id,
+            extra=extra
+        )
+        print(f"[Monitoring] WebSocket event published: {event_type} for task {task_uuid}")
         
     except Exception as e:
-        print(f"[Monitoring] Failed to notify task event: {e}")
+        print(f"[Monitoring] Failed to publish WebSocket event: {e}")
 
 
 @celery_app.task(
@@ -237,7 +257,8 @@ def process_task_complete(
     error_message: str = None,
     traceback_info: str = None,
     retry_count: int = None,
-    max_retries: int = None
+    max_retries: int = None,
+    user_id: int = None
 ):
     """
     统一处理任务完成事件（成功或失败）
@@ -246,7 +267,7 @@ def process_task_complete(
     1. 更新数据库状态
     2. 记录指标
     3. 发送告警（如果需要）
-    4. WebSocket 通知
+    4. 发布 WebSocket 事件
     
     Args:
         task_uuid: 任务 UUID
@@ -258,6 +279,7 @@ def process_task_complete(
         traceback_info: 堆栈信息（失败时）
         retry_count: 当前重试次数
         max_retries: 最大重试次数
+        user_id: 用户 ID
     """
     extra = {
         'completed_at': datetime.utcnow()
@@ -276,10 +298,32 @@ def process_task_complete(
     
     record_metrics.delay('completed', task_name, task_id, {'status': status})
     
+    event_type = 'completed' if status == 'SUCCESS' else 'failed'
+    websocket_extra = {}
+    if result is not None:
+        websocket_extra['result'] = result
+    if error_message is not None:
+        websocket_extra['error'] = error_message
+    if retry_count is not None:
+        websocket_extra['retry_count'] = retry_count
+    
+    publish_websocket_event.delay(
+        task_uuid=task_uuid,
+        event_type=event_type,
+        task_name=task_name,
+        status=status,
+        user_id=user_id,
+        extra=websocket_extra
+    )
+    
     if status == 'FAILED' and settings.ALERT_ON_FAILED_TASK:
         if retry_count is not None and max_retries is not None:
             if retry_count >= max_retries:
-                send_failure_alert.delay(task_uuid, error_message or 'Unknown error', task_name)
+                send_failure_alert.delay(
+                    task_uuid,
+                    error_message or 'Unknown error',
+                    task_name
+                )
     
     print(f"[Monitoring] Processed task complete: {task_uuid} - {status}")
 
@@ -293,7 +337,8 @@ def process_task_start(
     self,
     task_uuid: str,
     task_name: str,
-    task_id: str
+    task_id: str,
+    user_id: int = None
 ):
     """
     统一处理任务开始事件
@@ -302,6 +347,7 @@ def process_task_start(
         task_uuid: 任务 UUID
         task_name: 任务名称
         task_id: Celery 任务 ID
+        user_id: 用户 ID
     """
     update_task_status.delay(
         task_uuid,
@@ -310,6 +356,14 @@ def process_task_start(
     )
     
     record_metrics.delay('started', task_name, task_id)
+    
+    publish_websocket_event.delay(
+        task_uuid=task_uuid,
+        event_type='started',
+        task_name=task_name,
+        status='PROCESSING',
+        user_id=user_id
+    )
     
     print(f"[Monitoring] Processed task start: {task_uuid}")
 
@@ -323,7 +377,8 @@ def process_task_submit(
     self,
     task_uuid: str,
     task_name: str,
-    celery_task_id: str
+    celery_task_id: str,
+    user_id: int = None
 ):
     """
     统一处理任务提交事件（发布到队列后）
@@ -332,6 +387,7 @@ def process_task_submit(
         task_uuid: 任务 UUID
         task_name: 任务名称
         celery_task_id: Celery 任务 ID
+        user_id: 用户 ID
     """
     update_task_status.delay(
         task_uuid,
@@ -340,6 +396,15 @@ def process_task_submit(
     )
     
     record_metrics.delay('submitted', task_name)
+    
+    publish_websocket_event.delay(
+        task_uuid=task_uuid,
+        event_type='submitted',
+        task_name=task_name,
+        status='PENDING',
+        user_id=user_id,
+        extra={'celery_task_id': celery_task_id}
+    )
     
     print(f"[Monitoring] Processed task submit: {task_uuid}")
 
@@ -354,7 +419,8 @@ def process_task_retry(
     task_uuid: str,
     task_name: str,
     retry_count: int,
-    reason: str = None
+    reason: str = None,
+    user_id: int = None
 ):
     """
     统一处理任务重试事件
@@ -364,6 +430,7 @@ def process_task_retry(
         task_name: 任务名称
         retry_count: 当前重试次数
         reason: 重试原因
+        user_id: 用户 ID
     """
     update_task_status.delay(
         task_uuid,
@@ -372,6 +439,15 @@ def process_task_retry(
     )
     
     record_metrics.delay('retried', task_name, extra={'retry_count': retry_count})
+    
+    publish_websocket_event.delay(
+        task_uuid=task_uuid,
+        event_type='retried',
+        task_name=task_name,
+        status='PENDING',
+        user_id=user_id,
+        extra={'retry_count': retry_count, 'reason': reason}
+    )
     
     print(f"[Monitoring] Processed task retry: {task_uuid} (count: {retry_count})")
 
@@ -384,7 +460,8 @@ def process_task_retry(
 def process_task_cancel(
     self,
     task_uuid: str,
-    task_name: str = None
+    task_name: str = None,
+    user_id: int = None
 ):
     """
     统一处理任务取消事件
@@ -392,11 +469,20 @@ def process_task_cancel(
     Args:
         task_uuid: 任务 UUID
         task_name: 任务名称
+        user_id: 用户 ID
     """
     update_task_status.delay(
         task_uuid,
         'CANCELLED',
         {'cancelled_at': datetime.utcnow()}
+    )
+    
+    publish_websocket_event.delay(
+        task_uuid=task_uuid,
+        event_type='cancelled',
+        task_name=task_name,
+        status='CANCELLED',
+        user_id=user_id
     )
     
     print(f"[Monitoring] Processed task cancel: {task_uuid}")

@@ -21,7 +21,7 @@ from app.tasks.monitoring_tasks import (
     update_task_status,
     record_metrics,
     send_failure_alert,
-    notify_task_event,
+    publish_websocket_event,
     MonitoringBaseTask
 )
 
@@ -44,6 +44,6 @@ __all__ = [
     "update_task_status",
     "record_metrics",
     "send_failure_alert",
-    "notify_task_event",
+    "publish_websocket_event",
     "MonitoringBaseTask"
 ]

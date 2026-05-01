@@ -1,3 +1,12 @@
+"""
+WebSocket 管理器（集成 Redis Pub/Sub）
+
+工作流程：
+1. Celery Worker → Redis Pub/Sub → 发布任务事件
+2. FastAPI 应用 → Redis Pub/Sub → 订阅任务事件
+3. WebSocket 管理器 → 收到事件后推送给 WebSocket 客户端
+"""
+
 import asyncio
 import json
 from typing import Dict, Set, Optional
@@ -5,7 +14,7 @@ from datetime import datetime
 from fastapi import WebSocket
 
 from app.core.metrics import metrics_collector
-from app.models import Task, TaskStatus
+from app.core.redis_pubsub import redis_pubsub
 
 
 class Connection:
@@ -21,8 +30,28 @@ class WebSocketManager:
     def __init__(self):
         self.active_connections: Dict[int, Set[Connection]] = {}
         self._lock = asyncio.Lock()
+        self._initialized = False
+    
+    async def initialize(self):
+        """
+        初始化：注册 Redis Pub/Sub 消息处理器
+        """
+        if self._initialized:
+            return
+        
+        redis_pubsub.register_handler(
+            redis_pubsub.CHANNEL_TASK_EVENTS,
+            self._handle_redis_message
+        )
+        
+        await redis_pubsub.start_listener([redis_pubsub.CHANNEL_TASK_EVENTS])
+        self._initialized = True
+        print("[WebSocketManager] Initialized with Redis Pub/Sub")
     
     async def connect(self, websocket: WebSocket, user_id: Optional[int] = None) -> Connection:
+        if not self._initialized:
+            await self.initialize()
+        
         await websocket.accept()
         connection = Connection(websocket, user_id)
         
@@ -38,7 +67,8 @@ class WebSocketManager:
             {
                 "type": "connected",
                 "user_id": user_id,
-                "timestamp": datetime.utcnow().isoformat()
+                "timestamp": datetime.utcnow().isoformat(),
+                "message": "WebSocket 连接成功，可接收实时任务状态更新"
             }
         )
         
@@ -80,40 +110,47 @@ class WebSocketManager:
                 for connection in list(user_connections):
                     await self.send_message(connection, message)
     
-    async def notify_task_update(self, task: Task, event_type: str, extra: dict = None):
-        message = {
-            "type": "task_update",
-            "event": event_type,
-            "task_uuid": str(task.uuid),
-            "task_name": task.name,
-            "status": task.status.value if hasattr(task.status, 'value') else str(task.status),
-            "user_id": task.user_id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "extra": extra or {}
+    async def _handle_redis_message(self, message: dict):
+        """
+        处理从 Redis Pub/Sub 收到的消息
+        自动推送给相关的 WebSocket 客户端
+        
+        Message 格式：
+        {
+            "type": "task_event",
+            "event": "submitted" | "started" | "completed" | "failed" | "cancelled" | "retried",
+            "task_uuid": "xxxx",
+            "task_name": "xxx",
+            "status": "PENDING" | "PROCESSING" | "SUCCESS" | "FAILED" | "CANCELLED",
+            "user_id": 123,
+            "timestamp": "2024-01-01T00:00:00",
+            "extra": { ... }
         }
+        """
+        message_type = message.get("type")
         
-        await self.broadcast_to_task(str(task.uuid), message)
-        
-        if task.user_id:
-            await self.broadcast_to_user(task.user_id, message)
-    
-    async def notify_task_submitted(self, task: Task):
-        await self.notify_task_update(task, "submitted")
-    
-    async def notify_task_started(self, task: Task):
-        await self.notify_task_update(task, "started")
-    
-    async def notify_task_completed(self, task: Task, result: dict = None):
-        await self.notify_task_update(task, "completed", {"result": result})
-    
-    async def notify_task_failed(self, task: Task, error: str = None):
-        await self.notify_task_update(task, "failed", {"error": error})
-    
-    async def notify_task_cancelled(self, task: Task):
-        await self.notify_task_update(task, "cancelled")
-    
-    async def notify_task_retried(self, task: Task):
-        await self.notify_task_update(task, "retried", {"retry_count": task.retry_count})
+        if message_type == "task_event":
+            task_uuid = message.get("task_uuid")
+            user_id = message.get("user_id")
+            
+            websocket_message = {
+                "type": "task_update",
+                "event": message.get("event"),
+                "task_uuid": task_uuid,
+                "task_name": message.get("task_name"),
+                "status": message.get("status"),
+                "user_id": user_id,
+                "timestamp": message.get("timestamp"),
+                "extra": message.get("extra", {})
+            }
+            
+            if task_uuid:
+                await self.broadcast_to_task(task_uuid, websocket_message)
+            
+            if user_id is not None:
+                await self.broadcast_to_user(user_id, websocket_message)
+                
+            print(f"[WebSocketManager] Broadcasted event: {message.get('event')} for task {task_uuid}")
     
     async def subscribe_to_task(self, connection: Connection, task_uuid: str):
         async with self._lock:
@@ -124,7 +161,8 @@ class WebSocketManager:
             {
                 "type": "subscribed",
                 "task_uuid": task_uuid,
-                "timestamp": datetime.utcnow().isoformat()
+                "timestamp": datetime.utcnow().isoformat(),
+                "message": f"已订阅任务 {task_uuid} 的实时状态更新"
             }
         )
     
@@ -137,7 +175,8 @@ class WebSocketManager:
             {
                 "type": "unsubscribed",
                 "task_uuid": task_uuid,
-                "timestamp": datetime.utcnow().isoformat()
+                "timestamp": datetime.utcnow().isoformat(),
+                "message": f"已取消订阅任务 {task_uuid}"
             }
         )
     
@@ -149,7 +188,8 @@ class WebSocketManager:
             connection,
             {
                 "type": "subscribed_all",
-                "timestamp": datetime.utcnow().isoformat()
+                "timestamp": datetime.utcnow().isoformat(),
+                "message": "已订阅所有任务的实时状态更新"
             }
         )
     
@@ -158,6 +198,23 @@ class WebSocketManager:
         for connections in self.active_connections.values():
             total += len(connections)
         return total
+    
+    async def get_connection_stats(self) -> dict:
+        """获取连接统计信息"""
+        total_connections = 0
+        total_subscriptions = 0
+        
+        async with self._lock:
+            for user_id, connections in self.active_connections.items():
+                total_connections += len(connections)
+                for conn in connections:
+                    total_subscriptions += len(conn.subscribed_tasks)
+        
+        return {
+            "total_connections": total_connections,
+            "total_subscriptions": total_subscriptions,
+            "timestamp": datetime.utcnow().isoformat()
+        }
 
 
 websocket_manager = WebSocketManager()
