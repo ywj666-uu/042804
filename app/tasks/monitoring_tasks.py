@@ -25,7 +25,7 @@ from app.core.database import sync_session_maker
 from app.models import Task as DBTask, TaskStatus
 from app.core.metrics import metrics_collector
 from app.core.config import settings
-from app.core.redis_pubsub import sync_redis_publisher
+from app.core.async_redis_publisher import async_redis_publisher
 from app.services.alert_service import alert_service
 
 
@@ -228,7 +228,7 @@ def publish_websocket_event(
         extra: 额外信息
     """
     try:
-        sync_redis_publisher.publish_task_event(
+        async_redis_publisher.publish_task_event(
             task_uuid=task_uuid,
             event_type=event_type,
             task_name=task_name,

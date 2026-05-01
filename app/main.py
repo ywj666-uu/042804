@@ -1,6 +1,7 @@
 import time
 import uuid
 from contextlib import asynccontextmanager
+from typing import Optional
 from fastapi import FastAPI, Request, status, APIRouter
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -10,6 +11,8 @@ from fastapi.openapi.utils import get_openapi
 from app.core.config import settings
 from app.core.database import init_db
 from app.core.metrics import metrics_collector, get_metrics_content
+from app.core.redis_pubsub import redis_pubsub
+from app.core.websocket_manager import websocket_manager
 from app.routers import auth, tasks, stats, websocket as ws_router
 
 import app.core.celery_signals
@@ -17,8 +20,29 @@ import app.core.celery_signals
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """
+    FastAPI 生命周期管理器
+    管理应用启动和关闭时的资源
+    """
     await init_db()
+    
+    if settings.WEBSOCKET_ENABLED:
+        await redis_pubsub.initialize()
+        
+        redis_pubsub.register_handler(
+            redis_pubsub.CHANNEL_TASK_EVENTS,
+            websocket_manager._handle_redis_message
+        )
+        
+        await redis_pubsub.start_listener([redis_pubsub.CHANNEL_TASK_EVENTS])
+        
+        print("[Lifespan] Redis Pub/Sub listener started")
+    
     yield
+    
+    if settings.WEBSOCKET_ENABLED:
+        await redis_pubsub.close()
+        print("[Lifespan] Redis Pub/Sub listener stopped")
 
 
 app = FastAPI(
@@ -118,13 +142,25 @@ async def root():
 
 @app.get("/health", tags=["健康检查"])
 async def health_check():
+    websocket_stats = {"status": "disabled"}
+    if settings.WEBSOCKET_ENABLED:
+        try:
+            stats = await websocket_manager.get_connection_stats()
+            websocket_stats = {
+                "status": "healthy",
+                "connections": stats["total_connections"],
+                "subscriptions": stats["total_subscriptions"]
+            }
+        except Exception as e:
+            websocket_stats = {"status": "unhealthy", "error": str(e)}
+    
     return {
         "status": "healthy",
         "timestamp": time.time(),
         "components": {
             "api": "healthy",
             "database": "healthy",
-            "websocket": "healthy" if settings.WEBSOCKET_ENABLED else "disabled"
+            "websocket": websocket_stats
         }
     }
 
@@ -162,6 +198,20 @@ def custom_openapi():
 - SMTP 邮件告警
 - Webhook 告警
 - 实时监控仪表盘（Grafana）
+
+## 架构改进
+
+### 严格的同步与异步环境分离
+1. **Celery Worker（同步环境）**：
+   - 通过 Celery 任务队列发送监控任务
+   - 监控 Worker 使用异步 Redis 发布器（每次调用创建独立连接）
+   - 不阻塞主业务 Worker
+
+2. **FastAPI 应用（异步环境）**：
+   - 使用 lifespan 钩子管理 RedisPubSubManager 生命周期
+   - 使用 aioredis 连接池
+   - 消息监听逻辑封装为后台任务
+   - 应用关闭时正确回收资源
         """,
         routes=app.routes,
     )
