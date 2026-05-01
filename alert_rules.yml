@@ -1,0 +1,65 @@
+groups:
+  - name: task_scheduler_alerts
+    rules:
+      - alert: HighTaskFailureRate
+        expr: sum(rate(tasks_failed_total[5m])) / sum(rate(tasks_completed_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "高任务失败率"
+          description: "过去5分钟内任务失败率超过 10%"
+
+      - alert: TaskFailedRepeatedly
+        expr: sum(tasks_failed_total) by (task_name) > 10
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "任务重复失败"
+          description: "任务 {{ $labels.task_name }} 失败次数超过 10 次"
+
+      - alert: HighAPILatency
+        expr: histogram_quantile(0.95, sum(rate(api_duration_seconds_bucket[5m])) by (le)) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API 延迟过高"
+          description: "95% 的 API 请求耗时超过 1 秒"
+
+      - alert: HighAPIErrorRate
+        expr: sum(rate(api_requests_total{status_code=~"5.."}[5m])) / sum(rate(api_requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API 错误率过高"
+          description: "过去5分钟内 API 错误率超过 5%"
+
+      - alert: TasksInProgressStuck
+        expr: sum(tasks_in_progress) > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "处理中的任务堆积"
+          description: "有超过 100 个任务正在处理中，可能存在性能问题"
+
+      - alert: WebSocketConnectionsHigh
+        expr: active_websocket_connections > 1000
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "WebSocket 连接数过高"
+          description: "当前 WebSocket 连接数超过 1000"
+
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "服务不可用"
+          description: "服务 {{ $labels.job }} 已停止响应"
